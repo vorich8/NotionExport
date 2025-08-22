@@ -8,6 +8,7 @@ using System.IO;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Text.RegularExpressions;
 
 namespace NotionHtmlExporter
 {
@@ -15,14 +16,13 @@ namespace NotionHtmlExporter
     {
         private static readonly HttpClient client = new HttpClient();
         private const string NotionVersion = "2022-06-28";
-
-        // Встроенные переменные
         private const string ApiKey = "";
         private const string PageId = "";
 
         private static string _outputDirectory = "notion_export";
         private static string _assetsDirectory = "assets";
         private static int _indentLevel = 0;
+        private static List<(string Title, string FileName)> _databaseList = new List<(string, string)>(); // Список баз данных для таблицы
 
         static async Task Main(string[] args)
         {
@@ -31,30 +31,30 @@ namespace NotionHtmlExporter
 
             try
             {
-                Console.WriteLine("Starting Notion export...");
-                Console.WriteLine($"API Key: {ApiKey.Substring(0, 10)}...");
-                Console.WriteLine($"Page ID: {PageId}");
-                Console.WriteLine($"Output directory: {_outputDirectory}");
+                Console.WriteLine("Начало экспорта Notion...");
+                Console.WriteLine($"Ключ API: {ApiKey.Substring(0, 10)}...");
+                Console.WriteLine($"ID страницы: {PageId}");
+                Console.WriteLine($"Директория вывода: {_outputDirectory}");
 
-                // Создаем директории
                 Directory.CreateDirectory(_outputDirectory);
                 Directory.CreateDirectory(_assetsDirectory);
 
-                // Устанавливаем заголовки для Notion API
                 client.DefaultRequestHeaders.Clear();
                 client.DefaultRequestHeaders.Add("Authorization", $"Bearer {ApiKey}");
                 client.DefaultRequestHeaders.Add("Notion-Version", NotionVersion);
                 client.DefaultRequestHeaders.Add("Accept", "application/json");
 
-                // Экспортируем главную страницу и все вложенные
-                await ExportPageRecursive(PageId, "index.html");
+                var rootPage = await GetPage(PageId);
+                var rootTitle = GetPageTitle(rootPage);
+                var rootFileName = $"{MakeValidFileName(rootTitle, PageId)}.html";
+                await ExportPageRecursive(PageId, rootFileName);
 
-                Console.WriteLine($"Successfully exported to {_outputDirectory}");
+                Console.WriteLine($"Успешно экспортировано в {_outputDirectory}");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error: {ex.Message}");
-                Console.WriteLine($"Stack trace: {ex.StackTrace}");
+                Console.WriteLine($"Ошибка: {ex.Message}");
+                Console.WriteLine($"Трассировка стека: {ex.StackTrace}");
             }
         }
 
@@ -67,53 +67,48 @@ namespace NotionHtmlExporter
             if (!string.IsNullOrEmpty(pageDirectory))
                 Directory.CreateDirectory(pageDirectory);
 
-            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Exporting page: {currentPath}");
+            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Экспорт страницы: {currentPath}");
             _indentLevel++;
 
             try
             {
-                // Получаем информацию о странице
                 var page = await GetPage(pageId);
                 var title = GetPageTitle(page);
                 var icon = GetPageIcon(page);
                 var cover = GetPageCover(page);
 
-                // Получаем блоки страницы
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Fetching blocks...");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Получение блоков...");
                 var blocks = await GetAllBlocks(pageId);
 
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Found {blocks.Count} blocks");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Найдено {blocks.Count} блоков");
 
-                // Скачиваем медиа файлы
                 var downloadedFiles = new Dictionary<string, string>();
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Downloading media files...");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Загрузка медиафайлов...");
                 foreach (var block in blocks)
                 {
                     await DownloadBlockMedia(block.AsObject(), downloadedFiles);
                 }
 
-                // Генерируем HTML
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Generating HTML...");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Генерация HTML...");
                 var html = GenerateHtml(title, icon, cover, blocks, downloadedFiles, currentPath);
 
-                // Сохраняем HTML
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Saving HTML...");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Сохранение HTML...");
                 await File.WriteAllTextAsync(fullPath, html, Encoding.UTF8);
 
-                // Рекурсивно обрабатываем дочерние страницы и связанные базы данных
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Processing child pages and databases...");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Обработка дочерних страниц и баз данных...");
                 foreach (var block in blocks)
                 {
                     var blockObj = block.AsObject();
                     await ProcessChildPagesAndDatabases(blockObj, currentPath);
                 }
 
-                // Обрабатываем базы данных в свойствах страницы
                 await ProcessDatabaseProperties(page, currentPath);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Error exporting page {pageId}: {ex.Message}");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка экспорта страницы {pageId}: {ex.Message}");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Трассировка стека: {ex.StackTrace}");
+                throw;
             }
             finally
             {
@@ -131,7 +126,7 @@ namespace NotionHtmlExporter
                 {
                     var childPageId = block["id"].ToString();
                     var childTitle = block["child_page"]?["title"]?.ToString() ?? "untitled";
-                    var safeFileName = $"{MakeValidFileName(childTitle)}.html";
+                    var safeFileName = $"{MakeValidFileName(childTitle, childPageId)}.html";
 
                     await ExportPageRecursive(childPageId, safeFileName, parentPath);
                 }
@@ -139,13 +134,26 @@ namespace NotionHtmlExporter
                 {
                     var databaseId = block["id"].ToString();
                     var dbTitle = block["child_database"]?["title"]?.ToString() ?? "untitled";
-                    var safeFileName = $"{MakeValidFileName(dbTitle)}_{databaseId}.html"; // Добавляем ID для уникальности
+                    var safeFileName = $"{MakeValidFileName(dbTitle, databaseId)}.html";
 
-                    await ExportDatabase(databaseId, safeFileName, parentPath);
+                    try
+                    {
+                        var database = await GetDatabase(databaseId);
+                        if (database["is_inline"]?.GetValue<bool>() == true)
+                        {
+                            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Пропуск связанной базы данных: {dbTitle} ({databaseId})");
+                            return;
+                        }
+                        _databaseList.Add((dbTitle, Path.Combine(parentPath, safeFileName)));
+                        await ExportDatabase(databaseId, safeFileName, parentPath);
+                    }
+                    catch (HttpRequestException ex) when (ex.Message.Contains("400"))
+                    {
+                        Console.WriteLine($"{new string(' ', _indentLevel * 2)}Пропуск базы данных {databaseId}: вероятно, это связанная база данных ({ex.Message})");
+                    }
                 }
                 else if (block.TryGetPropertyValue(type, out var content))
                 {
-                    // Рекурсивно проверяем вложенные блоки
                     var contentObj = content.AsObject();
                     foreach (var prop in contentObj)
                     {
@@ -170,7 +178,7 @@ namespace NotionHtmlExporter
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Error processing child block: {ex.Message}");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка обработки дочернего блока: {ex.Message}");
             }
         }
 
@@ -191,7 +199,7 @@ namespace NotionHtmlExporter
                             if (rel["id"] != null)
                             {
                                 var pageId = rel["id"].ToString();
-                                var safeFileName = $"{MakeValidFileName(prop.Key)}_{pageId}.html"; // Добавляем ID для уникальности
+                                var safeFileName = $"{MakeValidFileName(prop.Key, pageId)}.html";
                                 await ExportPageRecursive(pageId, safeFileName, parentPath);
                             }
                         }
@@ -200,27 +208,24 @@ namespace NotionHtmlExporter
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Error processing database properties: {ex.Message}");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка обработки свойств базы данных: {ex.Message}");
             }
         }
 
         static async Task ExportDatabase(string databaseId, string fileName, string parentPath)
         {
-            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Exporting database: {fileName}");
+            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Экспорт базы данных: {fileName}");
 
             try
             {
-                // Получаем информацию о базе данных
                 var database = await GetDatabase(databaseId);
                 var title = GetDatabaseTitle(database);
 
-                // Получаем все страницы базы данных
                 var pages = await QueryDatabase(databaseId);
 
                 var html = GenerateDatabaseHtml(title, pages, parentPath);
 
-                // Исправляем путь для сохранения файла базы данных
-                var safeFileName = MakeValidFileName(fileName); // Убедимся, что имя файла безопасно
+                var safeFileName = MakeValidFileName(fileName, databaseId);
                 var fullPath = Path.Combine(_outputDirectory, parentPath, safeFileName);
                 var pageDirectory = Path.GetDirectoryName(fullPath);
                 if (!string.IsNullOrEmpty(pageDirectory))
@@ -228,19 +233,19 @@ namespace NotionHtmlExporter
 
                 await File.WriteAllTextAsync(fullPath, html, Encoding.UTF8);
 
-                // Экспортируем каждую страницу базы данных
                 foreach (var page in pages)
                 {
                     var pageId = page["id"].ToString();
                     var pageTitle = GetPageTitle(page.AsObject());
-                    var pageFileName = $"{MakeValidFileName(pageTitle)}_{pageId}.html"; // Добавляем ID для уникальности
+                    var pageFileName = $"{MakeValidFileName(pageTitle, pageId)}.html";
 
                     await ExportPageRecursive(pageId, pageFileName, parentPath);
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Error exporting database {databaseId}: {ex.Message}");
+                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка экспорта базы данных {databaseId}: {ex.Message}");
+                throw;
             }
         }
 
@@ -268,48 +273,53 @@ namespace NotionHtmlExporter
             {
                 ["page_size"] = 100
             };
-            var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
-
-            var response = await client.PostAsync($"https://api.notion.com/v1/databases/{databaseId}/query", content);
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorContent = await response.Content.ReadAsStringAsync();
-                throw new HttpRequestException($"Failed to query database {databaseId}: {response.StatusCode} - {errorContent}");
-            }
-
-            var responseContent = await response.Content.ReadAsStringAsync();
-            var json = JsonNode.Parse(responseContent).AsObject();
-            var results = json["results"].AsArray();
-
-            // Handle pagination
             var allResults = new JsonArray();
-            foreach (var result in results)
+            string nextCursor = null;
+
+            while (true)
             {
-                allResults.Add(JsonNode.Parse(result.ToJsonString()));
-            }
-
-            string nextCursor = json["next_cursor"]?.ToString();
-            while (!string.IsNullOrEmpty(nextCursor))
-            {
-                payload["start_cursor"] = nextCursor;
-                content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
-                response = await client.PostAsync($"https://api.notion.com/v1/databases/{databaseId}/query", content);
-                if (!response.IsSuccessStatusCode)
+                try
                 {
-                    var errorContent = await response.Content.ReadAsStringAsync();
-                    throw new HttpRequestException($"Failed to query database {databaseId}: {response.StatusCode} - {errorContent}");
+                    if (!string.IsNullOrEmpty(nextCursor))
+                        payload["start_cursor"] = nextCursor;
+
+                    var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+                    var response = await client.PostAsync($"https://api.notion.com/v1/databases/{databaseId}/query", content);
+
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        var errorContent = await response.Content.ReadAsStringAsync();
+                        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                        {
+                            var retryAfter = response.Headers.RetryAfter?.Delta?.TotalSeconds ?? 1;
+                            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Лимит запросов, повтор через {retryAfter} секунд...");
+                            await Task.Delay(TimeSpan.FromSeconds(retryAfter));
+                            continue;
+                        }
+                        Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка запроса к базе данных {databaseId}: {response.StatusCode} - {errorContent}");
+                        throw new HttpRequestException($"Не удалось запросить базу данных {databaseId}: {response.StatusCode} - {errorContent}");
+                    }
+
+                    var responseContent = await response.Content.ReadAsStringAsync();
+                    var json = JsonNode.Parse(responseContent).AsObject();
+                    var results = json["results"].AsArray();
+
+                    foreach (var result in results)
+                    {
+                        allResults.Add(JsonNode.Parse(result.ToJsonString()));
+                    }
+
+                    nextCursor = json["next_cursor"]?.ToString();
+                    if (string.IsNullOrEmpty(nextCursor))
+                        break;
+
+                    await Task.Delay(100);
                 }
-
-                responseContent = await response.Content.ReadAsStringAsync();
-                json = JsonNode.Parse(responseContent).AsObject();
-                results = json["results"].AsArray();
-
-                foreach (var result in results)
+                catch (Exception ex)
                 {
-                    allResults.Add(JsonNode.Parse(result.ToJsonString()));
+                    Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка запроса базы данных {databaseId}: {ex.Message}");
+                    throw;
                 }
-
-                nextCursor = json["next_cursor"]?.ToString();
             }
 
             return allResults;
@@ -323,25 +333,46 @@ namespace NotionHtmlExporter
 
             while (hasMore)
             {
-                var url = $"https://api.notion.com/v1/blocks/{blockId}/children?page_size=100";
-                if (!string.IsNullOrEmpty(startCursor))
-                    url += $"&start_cursor={startCursor}";
-
-                var response = await client.GetAsync(url);
-                response.EnsureSuccessStatusCode();
-
-                var content = await response.Content.ReadAsStringAsync();
-                var json = JsonNode.Parse(content).AsObject();
-
-                var results = json["results"].AsArray();
-                foreach (var block in results)
+                try
                 {
-                    var blockCopy = JsonNode.Parse(block.ToJsonString());
-                    allBlocks.Add(blockCopy);
-                }
+                    var url = $"https://api.notion.com/v1/blocks/{blockId}/children?page_size=100";
+                    if (!string.IsNullOrEmpty(startCursor))
+                        url += $"&start_cursor={startCursor}";
 
-                hasMore = json["has_more"]?.GetValue<bool>() ?? false;
-                startCursor = json["next_cursor"]?.ToString();
+                    var response = await client.GetAsync(url);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        var errorContent = await response.Content.ReadAsStringAsync();
+                        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                        {
+                            var retryAfter = response.Headers.RetryAfter?.Delta?.TotalSeconds ?? 1;
+                            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Лимит запросов, повтор через {retryAfter} секунд...");
+                            await Task.Delay(TimeSpan.FromSeconds(retryAfter));
+                            continue;
+                        }
+                        throw new HttpRequestException($"Не удалось получить блоки для {blockId}: {response.StatusCode} - {errorContent}");
+                    }
+
+                    var content = await response.Content.ReadAsStringAsync();
+                    var json = JsonNode.Parse(content).AsObject();
+
+                    var results = json["results"].AsArray();
+                    foreach (var block in results)
+                    {
+                        var blockCopy = JsonNode.Parse(block.ToJsonString());
+                        allBlocks.Add(blockCopy);
+                    }
+
+                    hasMore = json["has_more"]?.GetValue<bool>() ?? false;
+                    startCursor = json["next_cursor"]?.ToString();
+
+                    await Task.Delay(100);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка получения блоков для {blockId}: {ex.Message}");
+                    throw;
+                }
             }
 
             return allBlocks;
@@ -378,7 +409,7 @@ namespace NotionHtmlExporter
 
                         if (!File.Exists(localPath))
                         {
-                            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Downloading: {fileName}");
+                            Console.WriteLine($"{new string(' ', _indentLevel * 2)}Загрузка: {fileName}");
 
                             try
                             {
@@ -390,7 +421,7 @@ namespace NotionHtmlExporter
                             }
                             catch (Exception ex)
                             {
-                                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Failed to download {mediaUrl}: {ex.Message}");
+                                Console.WriteLine($"{new string(' ', _indentLevel * 2)}Не удалось загрузить {mediaUrl}: {ex.Message}");
                                 return;
                             }
                         }
@@ -400,7 +431,7 @@ namespace NotionHtmlExporter
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"{new string(' ', _indentLevel * 2)}Error downloading media: {ex.Message}");
+                    Console.WriteLine($"{new string(' ', _indentLevel * 2)}Ошибка загрузки медиа: {ex.Message}");
                 }
             }
         }
@@ -503,7 +534,6 @@ namespace NotionHtmlExporter
             html.AppendLine("</head>");
             html.AppendLine("<body>");
 
-            // Обложка
             if (!string.IsNullOrEmpty(cover))
             {
                 var coverUrl = downloadedFiles.ContainsKey(cover) ? $"{relativePathToAssets}{downloadedFiles[cover]}" : cover;
@@ -512,7 +542,6 @@ namespace NotionHtmlExporter
 
             html.AppendLine("<div class=\"notion-header\">");
 
-            // Иконка
             if (!string.IsNullOrEmpty(icon))
             {
                 if (icon.StartsWith("http"))
@@ -531,7 +560,19 @@ namespace NotionHtmlExporter
 
             html.AppendLine("<div class=\"notion-content\">");
 
-            // Обрабатываем все блоки
+            // Добавляем таблицу баз данных
+            if (_databaseList.Any())
+            {
+                html.AppendLine("<h2>Базы данных</h2>");
+                html.AppendLine("<table class=\"notion-table\">");
+                html.AppendLine("<tr><th>Название базы данных</th><th>Ссылка</th></tr>");
+                foreach (var (dbTitle, dbFileName) in _databaseList)
+                {
+                    html.AppendLine($"<tr><td>{EscapeHtml(dbTitle)}</td><td><a href=\"{EscapeHtml(dbFileName)}\">Открыть</a></td></tr>");
+                }
+                html.AppendLine("</table>");
+            }
+
             foreach (var block in blocks)
             {
                 var blockHtml = ProcessBlock(block.AsObject(), downloadedFiles, relativePathToAssets);
@@ -558,7 +599,7 @@ namespace NotionHtmlExporter
             html.AppendLine("<head>");
             html.AppendLine("    <meta charset=\"UTF-8\">");
             html.AppendLine("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">");
-            html.AppendLine($"    <title>{EscapeHtml(title)} - Database</title>");
+            html.AppendLine($"    <title>{EscapeHtml(title)} - База данных</title>");
             html.AppendLine("    <style>");
             html.AppendLine("        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 2em; max-width: 1000px; margin: 0 auto; }");
             html.AppendLine("        .database-item { padding: 1em; border: 1px solid #ddd; margin: 0.5em 0; border-radius: 6px; background: white; }");
@@ -573,7 +614,7 @@ namespace NotionHtmlExporter
 
             html.AppendLine($"<h1>{EscapeHtml(title)}</h1>");
             html.AppendLine($"<div class=\"database-info\">");
-            html.AppendLine($"<p>Database with {pages.Count} items</p>");
+            html.AppendLine($"<p>База данных с {pages.Count} элементами</p>");
             html.AppendLine("</div>");
 
             foreach (var page in pages)
@@ -581,7 +622,7 @@ namespace NotionHtmlExporter
                 var pageObj = page.AsObject();
                 var pageTitle = GetPageTitle(pageObj);
                 var pageId = pageObj["id"].ToString();
-                var pageUrl = $"{MakeValidFileName(pageTitle)}_{pageId}.html"; // Добавляем ID для уникальности
+                var pageUrl = $"{MakeValidFileName(pageTitle, pageId)}.html";
 
                 html.AppendLine($"<div class=\"database-item\">");
                 html.AppendLine($"<h3><a href=\"{EscapeHtml(pageUrl)}\">{EscapeHtml(pageTitle)}</a></h3>");
@@ -622,12 +663,12 @@ namespace NotionHtmlExporter
                     "child_database" => ProcessChildDatabase(content),
                     "embed" => ProcessEmbed(content),
                     "bookmark" => ProcessBookmark(content),
-                    _ => $"<!-- Unsupported block type: {type} -->"
+                    _ => $"<!-- Неподдерживаемый тип блока: {type} -->"
                 };
             }
             catch (Exception ex)
             {
-                return $"<!-- Error processing block: {ex.Message} -->";
+                return $"<!-- Ошибка обработки блока: {ex.Message} -->";
             }
         }
 
@@ -706,13 +747,13 @@ namespace NotionHtmlExporter
                 }
 
                 if (string.IsNullOrEmpty(imageUrl))
-                    return "<!-- Image URL not found -->";
+                    return "<!-- URL изображения не найден -->";
 
                 return $"<figure><img src=\"{EscapeHtml(imageUrl)}\" style=\"max-width: 100%;\" /><figcaption>{captionText}</figcaption></figure>";
             }
             catch
             {
-                return "<!-- Error processing image -->";
+                return "<!-- Ошибка обработки изображения -->";
             }
         }
 
@@ -740,13 +781,13 @@ namespace NotionHtmlExporter
                 }
 
                 if (string.IsNullOrEmpty(fileUrl))
-                    return "<!-- File URL not found -->";
+                    return "<!-- URL файла не найден -->";
 
                 return $"<div class=\"notion-file\"><a href=\"{EscapeHtml(fileUrl)}\" download>{EscapeHtml(fileName)}</a></div>";
             }
             catch
             {
-                return "<!-- Error processing file -->";
+                return "<!-- Ошибка обработки файла -->";
             }
         }
 
@@ -771,13 +812,13 @@ namespace NotionHtmlExporter
                 }
 
                 if (string.IsNullOrEmpty(videoUrl))
-                    return "<!-- Video URL not found -->";
+                    return "<!-- URL видео не найден -->";
 
                 return $"<video controls style=\"max-width: 100%;\"><source src=\"{EscapeHtml(videoUrl)}\"></video>";
             }
             catch
             {
-                return "<!-- Error processing video -->";
+                return "<!-- Ошибка обработки видео -->";
             }
         }
 
@@ -861,28 +902,30 @@ namespace NotionHtmlExporter
             }
             catch (Exception ex)
             {
-                return $"<!-- Error processing table: {ex.Message} -->";
+                return $"<!-- Ошибка обработки таблицы: {ex.Message} -->";
             }
         }
 
         static string ProcessChildPage(JsonObject childPage)
         {
             var title = childPage["title"]?.ToString() ?? "Untitled page";
-            var safeFileName = $"{MakeValidFileName(title)}.html";
+            var pageId = childPage["id"]?.ToString() ?? Guid.NewGuid().ToString();
+            var safeFileName = $"{MakeValidFileName(title, pageId)}.html";
             return $"<div class=\"notion-child-page\"><strong>📄 <a href=\"{EscapeHtml(safeFileName)}\">{EscapeHtml(title)}</a></strong></div>";
         }
 
         static string ProcessChildDatabase(JsonObject childDatabase)
         {
             var title = childDatabase["title"]?.ToString() ?? "Untitled database";
-            var safeFileName = $"{MakeValidFileName(title)}.html";
+            var databaseId = childDatabase["id"]?.ToString() ?? Guid.NewGuid().ToString();
+            var safeFileName = $"{MakeValidFileName(title, databaseId)}.html";
             return $"<div class=\"notion-database\"><strong>🗃️ <a href=\"{EscapeHtml(safeFileName)}\">{EscapeHtml(title)}</a></strong></div>";
         }
 
         static string ProcessEmbed(JsonObject embed)
         {
             var url = embed["url"]?.ToString();
-            if (string.IsNullOrEmpty(url)) return "<!-- Embed URL not found -->";
+            if (string.IsNullOrEmpty(url)) return "<!-- URL встраивания не найден -->";
 
             return $"<div class=\"notion-embed\"><iframe src=\"{EscapeHtml(url)}\" style=\"width: 100%; height: 400px; border: none;\"></iframe></div>";
         }
@@ -890,7 +933,7 @@ namespace NotionHtmlExporter
         static string ProcessBookmark(JsonObject bookmark)
         {
             var url = bookmark["url"]?.ToString();
-            if (string.IsNullOrEmpty(url)) return "<!-- Bookmark URL not found -->";
+            if (string.IsNullOrEmpty(url)) return "<!-- URL закладки не найден -->";
 
             return $"<div class=\"notion-bookmark\"><a href=\"{EscapeHtml(url)}\" target=\"_blank\">{EscapeHtml(url)}</a></div>";
         }
@@ -954,13 +997,20 @@ namespace NotionHtmlExporter
             return depth > 0 ? string.Join("", Enumerable.Repeat("../", depth)) : "./";
         }
 
-        static string MakeValidFileName(string name)
+        static string MakeValidFileName(string name, string id = null)
         {
-            if (string.IsNullOrEmpty(name)) return "untitled";
+            if (string.IsNullOrEmpty(name)) return $"untitled_{id ?? Guid.NewGuid().ToString()}";
 
-            var invalidChars = Path.GetInvalidFileNameChars();
+            var invalidChars = Path.GetInvalidFileNameChars().Concat(new[] { ' ', '?', ':', '*', '"', '<', '>' }).ToArray();
             var validName = new string(name.Select(c => invalidChars.Contains(c) ? '_' : c).ToArray());
-            return validName.Length > 100 ? validName.Substring(0, 100) : validName;
+
+            validName = Regex.Replace(validName, @"_+", "_").Trim('_');
+            validName = validName.Length > 100 ? validName.Substring(0, 100) : validName;
+
+            if (!string.IsNullOrEmpty(id))
+                validName += $"_{id}";
+
+            return validName;
         }
 
         static string EscapeHtml(string text)
