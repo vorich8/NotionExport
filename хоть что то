@@ -44,6 +44,7 @@ namespace NotionHtmlExporter
                 client.DefaultRequestHeaders.Clear();
                 client.DefaultRequestHeaders.Add("Authorization", $"Bearer {ApiKey}");
                 client.DefaultRequestHeaders.Add("Notion-Version", NotionVersion);
+                client.DefaultRequestHeaders.Add("Accept", "application/json");
 
                 // Экспортируем главную страницу и все вложенные
                 await ExportPageRecursive(PageId, "index.html");
@@ -63,7 +64,8 @@ namespace NotionHtmlExporter
             var fullPath = Path.Combine(_outputDirectory, currentPath);
             var pageDirectory = Path.GetDirectoryName(fullPath);
 
-            Directory.CreateDirectory(pageDirectory);
+            if (!string.IsNullOrEmpty(pageDirectory))
+                Directory.CreateDirectory(pageDirectory);
 
             Console.WriteLine($"{new string(' ', _indentLevel * 2)}Exporting page: {currentPath}");
             _indentLevel++;
@@ -137,7 +139,7 @@ namespace NotionHtmlExporter
                 {
                     var databaseId = block["id"].ToString();
                     var dbTitle = block["child_database"]?["title"]?.ToString() ?? "untitled";
-                    var safeFileName = $"{MakeValidFileName(dbTitle)}.html";
+                    var safeFileName = $"{MakeValidFileName(dbTitle)}_{databaseId}.html"; // Добавляем ID для уникальности
 
                     await ExportDatabase(databaseId, safeFileName, parentPath);
                 }
@@ -153,7 +155,6 @@ namespace NotionHtmlExporter
                             {
                                 if (item is JsonObject childBlock)
                                 {
-                                    // Создаем копию объекта чтобы избежать конфликта родительских связей
                                     var childBlockCopy = JsonNode.Parse(childBlock.ToJsonString()).AsObject();
                                     await ProcessChildPagesAndDatabases(childBlockCopy, parentPath);
                                 }
@@ -161,7 +162,6 @@ namespace NotionHtmlExporter
                         }
                         else if (prop.Value is JsonObject childBlock)
                         {
-                            // Создаем копию объекта
                             var childBlockCopy = JsonNode.Parse(childBlock.ToJsonString()).AsObject();
                             await ProcessChildPagesAndDatabases(childBlockCopy, parentPath);
                         }
@@ -185,13 +185,15 @@ namespace NotionHtmlExporter
                     var propValue = prop.Value.AsObject();
                     if (propValue["type"].ToString() == "relation")
                     {
-                        var relation = propValue["relation"].AsObject();
-                        if (relation["database_id"] != null)
+                        var relation = propValue["relation"].AsArray();
+                        foreach (var rel in relation)
                         {
-                            var databaseId = relation["database_id"].ToString();
-                            var safeFileName = $"{MakeValidFileName(prop.Key)}_db.html";
-
-                            await ExportDatabase(databaseId, safeFileName, parentPath);
+                            if (rel["id"] != null)
+                            {
+                                var pageId = rel["id"].ToString();
+                                var safeFileName = $"{MakeValidFileName(prop.Key)}_{pageId}.html"; // Добавляем ID для уникальности
+                                await ExportPageRecursive(pageId, safeFileName, parentPath);
+                            }
                         }
                     }
                 }
@@ -217,7 +219,13 @@ namespace NotionHtmlExporter
 
                 var html = GenerateDatabaseHtml(title, pages, parentPath);
 
-                var fullPath = Path.Combine(_outputDirectory, parentPath, fileName);
+                // Исправляем путь для сохранения файла базы данных
+                var safeFileName = MakeValidFileName(fileName); // Убедимся, что имя файла безопасно
+                var fullPath = Path.Combine(_outputDirectory, parentPath, safeFileName);
+                var pageDirectory = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrEmpty(pageDirectory))
+                    Directory.CreateDirectory(pageDirectory);
+
                 await File.WriteAllTextAsync(fullPath, html, Encoding.UTF8);
 
                 // Экспортируем каждую страницу базы данных
@@ -225,9 +233,9 @@ namespace NotionHtmlExporter
                 {
                     var pageId = page["id"].ToString();
                     var pageTitle = GetPageTitle(page.AsObject());
-                    var pageFileName = $"{MakeValidFileName(pageTitle)}.html";
+                    var pageFileName = $"{MakeValidFileName(pageTitle)}_{pageId}.html"; // Добавляем ID для уникальности
 
-                    await ExportPageRecursive(pageId, pageFileName, Path.GetDirectoryName(parentPath));
+                    await ExportPageRecursive(pageId, pageFileName, parentPath);
                 }
             }
             catch (Exception ex)
@@ -256,13 +264,55 @@ namespace NotionHtmlExporter
 
         static async Task<JsonArray> QueryDatabase(string databaseId)
         {
-            var response = await client.PostAsync($"https://api.notion.com/v1/databases/{databaseId}/query",
-                new StringContent("{}", Encoding.UTF8, "application/json"));
-            response.EnsureSuccessStatusCode();
+            var payload = new JsonObject
+            {
+                ["page_size"] = 100
+            };
+            var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
 
-            var content = await response.Content.ReadAsStringAsync();
-            var json = JsonNode.Parse(content).AsObject();
-            return json["results"].AsArray();
+            var response = await client.PostAsync($"https://api.notion.com/v1/databases/{databaseId}/query", content);
+            if (!response.IsSuccessStatusCode)
+            {
+                var errorContent = await response.Content.ReadAsStringAsync();
+                throw new HttpRequestException($"Failed to query database {databaseId}: {response.StatusCode} - {errorContent}");
+            }
+
+            var responseContent = await response.Content.ReadAsStringAsync();
+            var json = JsonNode.Parse(responseContent).AsObject();
+            var results = json["results"].AsArray();
+
+            // Handle pagination
+            var allResults = new JsonArray();
+            foreach (var result in results)
+            {
+                allResults.Add(JsonNode.Parse(result.ToJsonString()));
+            }
+
+            string nextCursor = json["next_cursor"]?.ToString();
+            while (!string.IsNullOrEmpty(nextCursor))
+            {
+                payload["start_cursor"] = nextCursor;
+                content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+                response = await client.PostAsync($"https://api.notion.com/v1/databases/{databaseId}/query", content);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var errorContent = await response.Content.ReadAsStringAsync();
+                    throw new HttpRequestException($"Failed to query database {databaseId}: {response.StatusCode} - {errorContent}");
+                }
+
+                responseContent = await response.Content.ReadAsStringAsync();
+                json = JsonNode.Parse(responseContent).AsObject();
+                results = json["results"].AsArray();
+
+                foreach (var result in results)
+                {
+                    allResults.Add(JsonNode.Parse(result.ToJsonString()));
+                }
+
+                nextCursor = json["next_cursor"]?.ToString();
+            }
+
+            return allResults;
         }
 
         static async Task<JsonArray> GetAllBlocks(string blockId)
@@ -286,7 +336,6 @@ namespace NotionHtmlExporter
                 var results = json["results"].AsArray();
                 foreach (var block in results)
                 {
-                    // Создаем копию каждого блока чтобы избежать конфликта родительских связей
                     var blockCopy = JsonNode.Parse(block.ToJsonString());
                     allBlocks.Add(blockCopy);
                 }
@@ -532,7 +581,7 @@ namespace NotionHtmlExporter
                 var pageObj = page.AsObject();
                 var pageTitle = GetPageTitle(pageObj);
                 var pageId = pageObj["id"].ToString();
-                var pageUrl = $"./{MakeValidFileName(pageTitle)}.html";
+                var pageUrl = $"{MakeValidFileName(pageTitle)}_{pageId}.html"; // Добавляем ID для уникальности
 
                 html.AppendLine($"<div class=\"database-item\">");
                 html.AppendLine($"<h3><a href=\"{EscapeHtml(pageUrl)}\">{EscapeHtml(pageTitle)}</a></h3>");
@@ -568,7 +617,7 @@ namespace NotionHtmlExporter
                     "divider" => "<hr/>",
                     "quote" => ProcessQuote(content),
                     "callout" => ProcessCallout(content),
-                    "table" => ProcessTable(block),
+                    "table" => ProcessTable(block, downloadedFiles, relativePathToAssets),
                     "child_page" => ProcessChildPage(content),
                     "child_database" => ProcessChildDatabase(content),
                     "embed" => ProcessEmbed(content),
@@ -748,34 +797,86 @@ namespace NotionHtmlExporter
             return $"<div class=\"notion-callout\">{ProcessRichText(richText)}</div>";
         }
 
-        static string ProcessTable(JsonObject block)
+        static string ProcessTable(JsonObject block, Dictionary<string, string> downloadedFiles, string relativePathToAssets)
         {
             try
             {
                 var table = block["table"].AsObject();
                 var tableWidth = table["table_width"]?.GetValue<int>() ?? 1;
+                var hasColumnHeader = table["has_column_header"]?.GetValue<bool>() ?? false;
+                var hasRowHeader = table["has_row_header"]?.GetValue<bool>() ?? false;
 
-                return $"<div class=\"notion-table-container\">" +
-                       $"<table class=\"notion-table\">" +
-                       $"<tr><td colspan=\"{tableWidth}\">Table content (requires full implementation)</td></tr>" +
-                       $"</table></div>";
+                var tableBlocks = new JsonArray();
+                string startCursor = null;
+                bool hasMore = true;
+
+                while (hasMore)
+                {
+                    var url = $"https://api.notion.com/v1/blocks/{block["id"]}/children?page_size=100";
+                    if (!string.IsNullOrEmpty(startCursor))
+                        url += $"&start_cursor={startCursor}";
+
+                    var response = client.GetAsync(url).Result;
+                    response.EnsureSuccessStatusCode();
+
+                    var content = response.Content.ReadAsStringAsync().Result;
+                    var json = JsonNode.Parse(content).AsObject();
+
+                    var results = json["results"].AsArray();
+                    foreach (var rowBlock in results)
+                    {
+                        tableBlocks.Add(JsonNode.Parse(rowBlock.ToJsonString()));
+                    }
+
+                    hasMore = json["has_more"]?.GetValue<bool>() ?? false;
+                    startCursor = json["next_cursor"]?.ToString();
+                }
+
+                var html = new StringBuilder();
+                html.AppendLine("<table class=\"notion-table\">");
+
+                for (int i = 0; i < tableBlocks.Count; i++)
+                {
+                    var row = tableBlocks[i].AsObject();
+                    var cells = row["table_row"]?["cells"]?.AsArray() ?? new JsonArray();
+                    var isHeaderRow = hasColumnHeader && i == 0;
+
+                    html.AppendLine("<tr>");
+
+                    for (int j = 0; j < cells.Count; j++)
+                    {
+                        var cell = cells[j].AsArray();
+                        var isHeaderCell = (hasColumnHeader && i == 0) || (hasRowHeader && j == 0);
+                        var tag = isHeaderCell ? "th" : "td";
+                        var content = ProcessRichText(cell);
+
+                        html.AppendLine($"<{tag}>{content}</{tag}>");
+                    }
+
+                    html.AppendLine("</tr>");
+                }
+
+                html.AppendLine("</table>");
+                return html.ToString();
             }
-            catch
+            catch (Exception ex)
             {
-                return "<!-- Error processing table -->";
+                return $"<!-- Error processing table: {ex.Message} -->";
             }
         }
 
         static string ProcessChildPage(JsonObject childPage)
         {
             var title = childPage["title"]?.ToString() ?? "Untitled page";
-            return $"<div class=\"notion-child-page\"><strong>📄 {EscapeHtml(title)}</strong></div>";
+            var safeFileName = $"{MakeValidFileName(title)}.html";
+            return $"<div class=\"notion-child-page\"><strong>📄 <a href=\"{EscapeHtml(safeFileName)}\">{EscapeHtml(title)}</a></strong></div>";
         }
 
         static string ProcessChildDatabase(JsonObject childDatabase)
         {
             var title = childDatabase["title"]?.ToString() ?? "Untitled database";
-            return $"<div class=\"notion-database\"><strong>🗃️ {EscapeHtml(title)}</strong></div>";
+            var safeFileName = $"{MakeValidFileName(title)}.html";
+            return $"<div class=\"notion-database\"><strong>🗃️ <a href=\"{EscapeHtml(safeFileName)}\">{EscapeHtml(title)}</a></strong></div>";
         }
 
         static string ProcessEmbed(JsonObject embed)
@@ -812,7 +913,6 @@ namespace NotionHtmlExporter
 
                 if (applyFormatting)
                 {
-                    // Применяем форматирование
                     if (annotations["bold"]?.GetValue<bool>() == true)
                         formattedText = $"<strong>{formattedText}</strong>";
 
@@ -828,7 +928,6 @@ namespace NotionHtmlExporter
                     if (annotations["underline"]?.GetValue<bool>() == true)
                         formattedText = $"<u>{formattedText}</u>";
 
-                    // Добавляем ссылку если есть
                     if (!string.IsNullOrEmpty(href))
                         formattedText = $"<a href=\"{EscapeHtml(href)}\" target=\"_blank\">{formattedText}</a>";
                 }
